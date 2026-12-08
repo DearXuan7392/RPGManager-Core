@@ -10,13 +10,17 @@
  *   3. require / process / nw 由 shim.js 提供（真·Node 环境），这里不再伪造；
  *   4. 把 MV 的加密标记锁成 false，资源统一由服务端解密后以明文下发。
  *
- * 控制台 API：cheatSetNoclip(true) 穿墙 / cheatBattleDefeat() 只把生命设为 0 /
+ * 界面：横屏半透明全屏弹窗，左侧数值修改、右侧功能与战斗开关。
+ * 控制台 API：cheatSetNoclip(true) 穿墙 / cheatTeleport(mapId,x,y) 地图传送 /
+ * cheatBattleVictory() / cheatBattleDefeat() 调用游戏函数快速结算 /
+ * cheatZeroEnemyHp() / cheatZeroPartyHp() 直接把生命设为 0 /
+ * cheatSetOneHitKill(true) 一击必杀 / cheatSetBlockBattle(true) 屏蔽战斗 /
  * cheatSetHp(9999) 等数值修改，详见 cheatHelp()。
  */
 (function () {
     'use strict';
 
-    var VERSION = 10;
+    var VERSION = 12;
     if (window.__RPGCHEAT_READY === VERSION) return;
     window.__RPGCHEAT_READY = VERSION;
 
@@ -415,68 +419,184 @@
         } catch (e) { return false; }
     }
 
-    function killTroop() {
+    /** 直接把敌方全体生命设为 0，不调用任何结算函数 */
+    function zeroEnemyHp() {
         var troop = window.$gameTroop;
         if (!troop || typeof troop.members !== 'function') return false;
-        var killed = 0;
+        var changed = 0;
         troop.members().forEach(function (enemy) {
             if (!enemy) return;
             try {
-                if (typeof enemy.isDead === 'function' && enemy.isDead()) return;
-                if (typeof enemy.die === 'function') enemy.die();
-                else if (typeof enemy.setHp === 'function') enemy.setHp(0);
-                killed++;
+                if (typeof enemy.setHp === 'function') { enemy.setHp(0); changed++; }
             } catch (e) { }
         });
-        return killed > 0;
+        return changed > 0;
     }
 
-    function killParty() {
+    /** 直接把我方全员生命设为 0，不调用任何结算函数 */
+    function zeroPartyHp() {
         var party = getParty();
         if (!party) return false;
-        var killed = 0;
+        var changed = 0;
         party.members().forEach(function (actor) {
             if (!actor) return;
             try {
-                if (typeof actor.isDead === 'function' && actor.isDead()) return;
-                if (typeof actor.setHp === 'function') { actor.setHp(0); killed++; }
+                if (typeof actor.setHp === 'function') { actor.setHp(0); changed++; }
             } catch (e) { }
         });
-        return killed > 0;
+        return changed > 0;
     }
 
+    /** 战胜：调用游戏自身的胜利结算 */
     function forceVictory() {
         if (!inBattle()) return { ok: false, msg: '当前不在战斗中，无法使用' };
         var bm = window.BattleManager;
-        killTroop();
+        if (!bm || typeof bm.processVictory !== 'function') {
+            return { ok: false, msg: '该游戏不支持 processVictory' };
+        }
         try {
-            if (bm && typeof bm.processVictory === 'function') {
-                bm.processVictory();
-                return { ok: true, msg: '已立即胜利' };
-            }
-        } catch (e) { }
-        try {
-            if (bm && typeof bm.checkBattleEnd === 'function') {
-                bm.checkBattleEnd();
-                return { ok: true, msg: '已击倒全部敌人' };
-            }
-        } catch (e) { }
-        return { ok: false, msg: '该游戏不支持一键胜利' };
+            bm.processVictory();
+            report('战斗：调用 processVictory');
+            return { ok: true, msg: '已触发快速胜利' };
+        } catch (e) {
+            return { ok: false, msg: '调用胜利函数失败：' + e.message };
+        }
     }
 
+    /** 战败：调用游戏自身的失败结算 */
     function forceDefeat() {
         if (!inBattle()) return { ok: false, msg: '当前不在战斗中，无法使用' };
-        // 只把全员生命设为 0，战败结算交给游戏自身判定
-        var ok = killParty();
-        report('战斗：全员生命设为 0');
-        return ok
-            ? { ok: true, msg: '已把全员生命设为 0' }
-            : { ok: false, msg: '未能清空队伍生命' };
+        var bm = window.BattleManager;
+        if (!bm || typeof bm.processDefeat !== 'function') {
+            return { ok: false, msg: '该游戏不支持 processDefeat' };
+        }
+        try {
+            bm.processDefeat();
+            report('战斗：调用 processDefeat');
+            return { ok: true, msg: '已触发快速失败' };
+        } catch (e) {
+            return { ok: false, msg: '调用失败函数失败：' + e.message };
+        }
     }
 
     window.cheatBattleVictory = function () { return forceVictory().msg; };
     window.cheatBattleDefeat = function () { return forceDefeat().msg; };
+    window.cheatZeroEnemyHp = function () {
+        return zeroEnemyHp() ? '已把敌方生命设为 0' : '未能清空敌方生命';
+    };
+    window.cheatZeroPartyHp = function () {
+        return zeroPartyHp() ? '已把我方生命设为 0' : '未能清空我方生命';
+    };
     window.cheatInBattle = inBattle;
+
+    // =====================================================================
+    // 六·补、一击必杀 / 屏蔽战斗
+    // =====================================================================
+
+    var oneHitKill = false;
+    var oneHitPatched = false;
+
+    function installOneHitPatch() {
+        if (oneHitPatched) return true;
+        var GA = window.Game_Action;
+        if (!GA || !GA.prototype || typeof GA.prototype.apply !== 'function') return false;
+        oneHitPatched = true;
+
+        var originalApply = GA.prototype.apply;
+        GA.prototype.apply = function (target) {
+            var result = originalApply.apply(this, arguments);
+            if (!oneHitKill) return result;
+            try {
+                var subject = this.subject;
+                var isActorAttack = subject && typeof subject.isActor === 'function' && subject.isActor();
+                var isEnemyTarget = target && typeof target.isEnemy === 'function' && target.isEnemy();
+                if (isActorAttack && isEnemyTarget && typeof target.setHp === 'function') {
+                    target.setHp(0);
+                }
+            } catch (e) { }
+            return result;
+        };
+        return true;
+    }
+
+    (function watchOneHit() {
+        var start = Date.now();
+        (function tick() {
+            if (installOneHitPatch() || Date.now() - start > 30000) return;
+            setTimeout(tick, 100);
+        })();
+    })();
+
+    function setOneHitKill(on) {
+        oneHitKill = !!on;
+        installOneHitPatch();
+        report('一击必杀已' + (oneHitKill ? '开启' : '关闭'));
+        return oneHitKill;
+    }
+
+    var blockBattle = false;
+    var battleBlockPatched = false;
+
+    function installBattleBlockPatch() {
+        if (battleBlockPatched) return true;
+        var SM = window.SceneManager;
+        if (!SM || typeof SM.goto !== 'function') return false;
+        battleBlockPatched = true;
+
+        var originalGoto = SM.goto;
+        var originalPush = SM.push;
+
+        function isBattle(sceneClass) {
+            return blockBattle && !!window.Scene_Battle && sceneClass === window.Scene_Battle;
+        }
+
+        function cancelBattle() {
+            try {
+                if (window.BattleManager && typeof window.BattleManager.abort === 'function') {
+                    window.BattleManager.abort();
+                }
+            } catch (e) { }
+        }
+
+        SM.goto = function (sceneClass) {
+            if (isBattle(sceneClass)) {
+                cancelBattle();
+                return;
+            }
+            return originalGoto.apply(this, arguments);
+        };
+
+        if (typeof originalPush === 'function') {
+            SM.push = function (sceneClass) {
+                if (isBattle(sceneClass)) {
+                    cancelBattle();
+                    return;
+                }
+                return originalPush.apply(this, arguments);
+            };
+        }
+        return true;
+    }
+
+    (function watchBattleBlock() {
+        var start = Date.now();
+        (function tick() {
+            if (installBattleBlockPatch() || Date.now() - start > 30000) return;
+            setTimeout(tick, 100);
+        })();
+    })();
+
+    function setBlockBattle(on) {
+        blockBattle = !!on;
+        installBattleBlockPatch();
+        report('屏蔽战斗已' + (blockBattle ? '开启' : '关闭'));
+        return blockBattle;
+    }
+
+    window.cheatSetOneHitKill = setOneHitKill;
+    window.cheatIsOneHitKillOn = function () { return oneHitKill; };
+    window.cheatSetBlockBattle = setBlockBattle;
+    window.cheatIsBlockBattleOn = function () { return blockBattle; };
 
     // =====================================================================
     // 七、穿墙：只放开玩家的地形判定，不影响 NPC / 事件的碰撞
@@ -532,19 +652,104 @@
     window.cheatIsNoclipOn = function () { return noclipOn; };
 
     // =====================================================================
-    // 八、悬浮球 + 作弊面板（手机尺寸）
+    // 八、地图传送（输入内容只在当前游戏页面内保留，关闭游戏即遗忘）
+    // =====================================================================
+
+    var teleportDraft = { mapId: '', x: '', y: '' };
+
+    function mapExists(mapId, callback) {
+        var dm = window.DataManager;
+        if (!dm || typeof dm.loadMapData !== 'function') { callback(false); return; }
+
+        var gmap = window.$gameMap;
+        var current = (gmap && typeof gmap.mapId === 'function') ? gmap.mapId() : null;
+        var finished = false;
+        var timer = null;
+
+        function done(ok) {
+            if (finished) return;
+            finished = true;
+            if (timer) clearTimeout(timer);
+            // 探测完把当前地图数据装回去，别影响正在玩的地图
+            if (current !== null && current !== mapId) {
+                try { dm.loadMapData(current); } catch (e) { }
+            }
+            callback(ok);
+        }
+
+        try {
+            dm.loadMapData(mapId);
+        } catch (e) {
+            done(false);
+            return;
+        }
+
+        var deadline = Date.now() + 2500;
+        (function poll() {
+            var loaded = false;
+            try {
+                loaded = (typeof dm.isMapLoaded === 'function') ? !!dm.isMapLoaded() : !!window.$dataMap;
+            } catch (e) { }
+            if (loaded) { done(true); return; }
+            if (Date.now() > deadline) { done(false); return; }
+            timer = setTimeout(poll, 30);
+        })();
+    }
+
+    function teleportTo(mapId, x, y, callback) {
+        var id = toNumber(mapId);
+        var px = toNumber(x);
+        var py = toNumber(y);
+
+        if (id === null || id <= 0 || Math.floor(id) !== id) {
+            return { ok: false, msg: '请输入有效的地图 ID' };
+        }
+        if (px === null || py === null) {
+            return { ok: false, msg: '请输入有效的 X / Y 坐标' };
+        }
+        if (!window.$gameMap || !window.$gamePlayer) {
+            return { ok: false, msg: '还没进入游戏地图，无法传送' };
+        }
+
+        mapExists(id, function (ok) {
+            var msg;
+            if (ok) {
+                try {
+                    window.$gamePlayer.reserveTransfer(id, px, py,
+                        window.$gamePlayer.direction ? window.$gamePlayer.direction() : 2, 0);
+                    msg = '已传送到地图 ' + id + ' (' + px + ',' + py + ')';
+                    report(msg);
+                } catch (e) {
+                    msg = '传送失败';
+                }
+            } else {
+                msg = '地图 ' + id + ' 不存在';
+            }
+            if (typeof callback === 'function') callback(msg);
+        });
+        return { ok: true, msg: '正在确认地图 ' + id + '…' };
+    }
+
+    window.cheatTeleport = function (mapId, x, y) {
+        return teleportTo(mapId, x, y, function (msg) { report(msg); }).msg;
+    };
+
+    // =====================================================================
+    // 九、悬浮球 + 作弊面板（手机尺寸）
     // =====================================================================
 
     var UI_ID = 'rpg-cheat-host';
     var BALL = 46;        // px（页面 CSS 像素 ≈ dp，因为注入了 width=device-width 的 viewport）
-    var PANEL_W = 300;
     // 悬浮球由原生层（Compose）绘制：只有原生 View 才能永远盖在虚拟按键之上，
     // 页面里这只球隐藏起来，只用来告诉面板该往哪儿展开。
     var PAGE_BALL_HIDDEN = true;
 
     var ui = {
         host: null, btn: null, panel: null, tip: null, radarBtn: null,
-        noclipBtn: null, winBtn: null, loseBtn: null, open: false, battleTimer: null
+        noclipBtn: null, winBtn: null, loseBtn: null, zeroEnemyBtn: null, zeroPartyBtn: null,
+        oneHitBtn: null, blockBattleBtn: null,
+        teleportBox: null, tpMap: null, tpX: null, tpY: null, tpTip: null,
+        open: false, battleTimer: null
     };
 
     function clamp(v, min, max) { return Math.min(Math.max(v, min), max); }
@@ -556,21 +761,14 @@
         ui.host.style.top = clamp(top, 4, Math.max(4, maxTop)) + 'px';
     }
 
+    /** 手机端面板是半透明全屏弹窗，铺满横屏，不需要按悬浮球位置计算 */
     function placePanel() {
-        if (!ui.open) return;
-        var r = ui.host.getBoundingClientRect();
-        var pw = ui.panel.offsetWidth || PANEL_W;
-        var ph = ui.panel.offsetHeight || 320;
-
-        var left = r.left - pw - 10;
-        if (left < 8) left = r.right + 10;
-        left = clamp(left, 8, Math.max(8, window.innerWidth - pw - 8));
-        var top = clamp(r.top, 8, Math.max(8, window.innerHeight - ph - 8));
-
-        ui.panel.style.left = left + 'px';
-        ui.panel.style.top = top + 'px';
-        // 屏幕矮的时候让面板自己滚动，别把底部按钮裁掉
-        ui.panel.style.maxHeight = Math.max(180, window.innerHeight - top - 8) + 'px';
+        if (!ui.open || !ui.panel) return;
+        ui.panel.style.left = '0';
+        ui.panel.style.top = '0';
+        ui.panel.style.width = '100%';
+        ui.panel.style.height = '100%';
+        ui.panel.style.maxHeight = 'none';
     }
 
     function setTip(msg, isError) {
@@ -600,13 +798,27 @@
         if (!ui.panel) return;
         ui.open = (typeof force === 'boolean') ? force : !ui.open;
         notifyHost(ui.open);
-        ui.panel.style.display = ui.open ? 'block' : 'none';
+        ui.panel.style.display = ui.open ? 'flex' : 'none';
         ui.btn.classList.toggle('active', ui.open);
 
         if (ui.open) {
             placePanel();
             if (window.cheatIsRadarOn()) ui.radarBtn.innerText = '事件雷达：开';
-            if (ui.noclipBtn) ui.noclipBtn.innerText = '穿墙：' + (window.cheatIsNoclipOn() ? '开' : '关');
+            if (ui.noclipBtn) {
+                var noclipOn = window.cheatIsNoclipOn();
+                ui.noclipBtn.innerText = '穿墙：' + (noclipOn ? '开' : '关');
+                ui.noclipBtn.classList.toggle('on', noclipOn);
+            }
+            if (ui.oneHitBtn) {
+                var hitOn = window.cheatIsOneHitKillOn();
+                ui.oneHitBtn.innerText = '一击必杀：' + (hitOn ? '开' : '关');
+                ui.oneHitBtn.classList.toggle('on', hitOn);
+            }
+            if (ui.blockBattleBtn) {
+                var blockOn = window.cheatIsBlockBattleOn();
+                ui.blockBattleBtn.innerText = '屏蔽战斗：' + (blockOn ? '开' : '关');
+                ui.blockBattleBtn.classList.toggle('on', blockOn);
+            }
             refreshBattleButtons();
             if (!ui.battleTimer) ui.battleTimer = setInterval(refreshBattleButtons, 500);
         } else if (ui.battleTimer) {
@@ -626,6 +838,36 @@
     function applyParam(paramId, inputEl, label) {
         var res = setParamAll(paramId, valueOrDefault(inputEl), label);
         setTip(res.msg, !res.ok);
+    }
+
+    function saveTeleportDraft() {
+        if (!ui.tpMap) return;
+        teleportDraft.mapId = ui.tpMap.value;
+        teleportDraft.x = ui.tpX.value;
+        teleportDraft.y = ui.tpY.value;
+    }
+
+    function openTeleport() {
+        ui.tpMap.value = teleportDraft.mapId;
+        ui.tpX.value = teleportDraft.x;
+        ui.tpY.value = teleportDraft.y;
+        ui.tpTip.innerText = '';
+        ui.teleportBox.style.display = 'block';
+    }
+
+    function closeTeleport() {
+        saveTeleportDraft();
+        ui.teleportBox.style.display = 'none';
+    }
+
+    function teleportFromDialog() {
+        saveTeleportDraft();
+        function show(msg) {
+            ui.tpTip.innerText = msg;
+            ui.tpTip.style.color = /不存在|失败|请输入|无法/.test(msg) ? '#ff8a80' : '#8ce99a';
+        }
+        var res = teleportTo(ui.tpMap.value, ui.tpX.value, ui.tpY.value, show);
+        show(res.msg);
     }
 
     function buildUI() {
@@ -649,7 +891,6 @@
             'z-index:2147483647;left:0;top:0;';
 
         var root = host.attachShadow({ mode: 'open' });
-        var pw = Math.min(PANEL_W, Math.round(window.innerWidth * 0.78));
 
         root.innerHTML = [
             '<style>',
@@ -659,58 +900,93 @@
             'box-shadow:0 6px 18px rgba(0,0,0,.45),inset 0 0 0 1px rgba(255,255,255,.4);',
             'display:flex;align-items:center;justify-content:center;color:#fff;',
             'font:700 13px/1 sans-serif;letter-spacing:1px;opacity:.62;',
-            'cursor:grab;user-select:none;touch-action:none;transition:opacity .15s,transform .15s;}',
+            'cursor:grab;user-select:none;touch-action:none;}',
             '.ball.active{opacity:1;background:radial-gradient(circle at 32% 28%,#8ef0b8,#0f9f63 72%);}',
-            '.ball.dragging{transform:scale(1.08);opacity:1;}',
-            '.panel{position:fixed;z-index:1;display:none;width:' + pw + 'px;box-sizing:border-box;',
-            'max-height:82vh;overflow-y:auto;-webkit-overflow-scrolling:touch;',
-            'background:#18181f;border:1px solid #4fc3f7;border-radius:12px;',
-            'padding:12px;color:#e9e9f2;font:13px/1.5 sans-serif;',
-            'box-shadow:0 16px 36px rgba(0,0,0,.6);}',
-            '.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;}',
-            '.title{color:#4fc3f7;font-weight:700;}',
-            '.close{cursor:pointer;color:#9aa0ad;font-size:20px;line-height:1;padding:0 6px;}',
-            '.row{display:grid;grid-template-columns:34px minmax(0,1fr) 52px 52px;',
-            'align-items:center;gap:6px;margin-bottom:8px;}',
-            '.row label{color:#b8becc;font-size:12px;}',
+            '/* 横屏半透明全屏弹窗：两列布局，左数值右功能 */',
+            '.panel{position:fixed;z-index:1;display:none;left:0;top:0;width:100%;height:100%;',
+            'box-sizing:border-box;flex-direction:column;padding:8px 14px 4px;',
+            'background:rgba(10,12,20,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);',
+            'color:#e9e9f2;font:13px/1.35 sans-serif;}',
+            '.head{display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;',
+            'margin-bottom:6px;border-bottom:1px solid rgba(79,195,247,.4);padding-bottom:4px;}',
+            '.title{color:#4fc3f7;font-weight:700;font-size:15px;}',
+            '.close{cursor:pointer;color:#9aa0ad;font-size:24px;line-height:1;padding:0 6px;}',
+            '.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;flex:1;min-height:0;overflow-y:auto;}',
+            '.col{min-width:0;}',
+            '.section-title{color:#7c8391;font-size:10px;font-weight:700;letter-spacing:1px;',
+            'margin:6px 0 4px;border-bottom:1px solid #33333f;padding-bottom:2px;}',
+            '.row{display:grid;grid-template-columns:28px minmax(0,1fr) 38px 38px;',
+            'align-items:center;gap:4px;margin-bottom:5px;}',
+            '.row label{color:#b8becc;font-size:11px;}',
             '.row button{width:100%;}',
-            'input{width:100%;box-sizing:border-box;min-width:0;background:#0f0f14;border:1px solid #3a3a48;',
-            'color:#fff;border-radius:6px;padding:7px 8px;font:13px sans-serif;outline:none;}',
+            'input{width:100%;box-sizing:border-box;min-width:0;background:rgba(15,15,20,.85);',
+            'border:1px solid #3a3a48;color:#fff;border-radius:5px;padding:5px 6px;',
+            'font:12px sans-serif;outline:none;}',
             'input::placeholder{color:#7c8391;opacity:1;}',
-            'button{cursor:pointer;border:1px solid #3a3a48;background:#2a2a36;color:#e9e9f2;',
-            'border-radius:8px;padding:9px 8px;font:13px sans-serif;}',
+            'button{cursor:pointer;border:1px solid #3a3a48;background:rgba(42,42,54,.9);',
+            'color:#e9e9f2;border-radius:6px;padding:6px 5px;font:12px sans-serif;}',
             'button:active{background:#37415a;}',
-            'button.fillcolor{}',
-            'button.fill{color:#9fe6b8;border-color:#2f7d4f;font-size:12px;padding:9px 4px;}',
+            'button.fill{color:#9fe6b8;border-color:#2f7d4f;font-size:11px;padding:6px 2px;}',
             'button.primary{background:#4fc3f7;border-color:#4fc3f7;color:#10131a;font-weight:700;}',
-            '.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0;}',
-            '.grid.one{grid-template-columns:1fr;}',
+            '.grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:5px 0;}',
             'button:disabled{opacity:.4;background:#22222b;border-color:#33333f;color:#8b93a1;}',
             'button.win{border-color:#2f7d4f;}',
             'button.lose{border-color:#7d2f2f;}',
-            '.sep{height:1px;background:#33333f;margin:10px 0;}',
-            '.tip{font-size:11px;color:#8ce99a;min-height:16px;line-height:1.4;word-break:break-all;}',
+            'button.on{background:#1f5c3a;border-color:#4cd98a;color:#d6ffe6;}',
+            '.tip{flex:0 0 auto;font-size:10px;color:#8ce99a;min-height:14px;line-height:1.3;',
+            'word-break:break-all;margin-top:4px;}',
+            '.teleport{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:5;',
+            'display:none;width:min(360px,86vw);box-sizing:border-box;',
+            'background:rgba(18,18,26,.96);border:1px solid #4fc3f7;border-radius:10px;padding:14px;',
+            'box-shadow:0 12px 28px rgba(0,0,0,.7);}',
+            '.teleport .tp-row{display:grid;grid-template-columns:52px minmax(0,1fr);gap:6px;',
+            'align-items:center;margin-bottom:8px;}',
+            '.teleport .tp-actions{display:flex;gap:8px;justify-content:flex-end;}',
             '</style>',
             '<div class="ball" id="ball">作弊</div>',
             '<div class="panel" id="panel">',
-            '  <div class="head"><span class="title">作弊面板</span><span class="close" id="close">×</span></div>',
-            '  <div class="row"><label>生命</label><input id="hp" type="number" placeholder="9999"><button data-act="hp">应用</button><button data-act="hpfill" class="fill">回满</button></div>',
-            '  <div class="row"><label>魔法</label><input id="mp" type="number" placeholder="9999"><button data-act="mp">应用</button><button data-act="mpfill" class="fill">回满</button></div>',
-            '  <div class="row"><label>攻击</label><input id="atk" type="number" placeholder="999"><button data-act="atk">应用</button><button disabled>—</button></div>',
-            '  <div class="row"><label>金币</label><input id="gold" type="number" placeholder="999999"><button data-act="gold">应用</button><button disabled>—</button></div>',
-            '  <div class="grid">',
-            '    <button id="max" class="primary">一键拉满</button>',
-            '    <button id="radar">事件雷达：关</button>',
+            '  <div class="head"><span class="title">功能面板</span><span class="close" id="close">×</span></div>',
+            '  <div class="cols">',
+            '    <div class="col">',
+            '      <div class="section-title">数值修改</div>',
+            '      <div class="row"><label>生命</label><input id="hp" type="number" placeholder="9999"><button data-act="hp">应用</button><button data-act="hpfill" class="fill">回满</button></div>',
+            '      <div class="row"><label>魔法</label><input id="mp" type="number" placeholder="9999"><button data-act="mp">应用</button><button data-act="mpfill" class="fill">回满</button></div>',
+            '      <div class="row"><label>攻击</label><input id="atk" type="number" placeholder="999"><button data-act="atk">应用</button><button disabled>—</button></div>',
+            '      <div class="row"><label>金币</label><input id="gold" type="number" placeholder="999999"><button data-act="gold">应用</button><button disabled>—</button></div>',
+            '    </div>',
+            '    <div class="col">',
+            '      <div class="section-title">功能</div>',
+            '      <div class="grid">',
+            '        <button id="max" class="primary">一键拉满</button>',
+            '        <button id="radar">事件雷达：关</button>',
+            '      </div>',
+            '      <div class="grid">',
+            '        <button id="noclip">穿墙：关</button>',
+            '        <button id="teleport-btn">地图传送</button>',
+            '      </div>',
+            '      <div class="section-title">战斗</div>',
+            '      <div class="grid">',
+            '        <button id="win" class="win" disabled>战胜</button>',
+            '        <button id="lose" class="lose" disabled>战败</button>',
+            '      </div>',
+            '      <div class="grid">',
+            '        <button id="zero-enemy">敌方生命清零</button>',
+            '        <button id="zero-party">我方生命清零</button>',
+            '      </div>',
+            '      <div class="grid">',
+            '        <button id="one-hit">一击必杀：关</button>',
+            '        <button id="block-battle">屏蔽战斗：关</button>',
+            '      </div>',
+            '    </div>',
             '  </div>',
-            '  <div class="grid one">',
-            '    <button id="noclip">穿墙：关</button>',
+            '  <div class="tip" id="tip"></div>',
+            '  <div class="teleport" id="teleport-box">',
+            '    <div class="tp-row"><label>地图 ID</label><input id="tp-map" type="number" placeholder="如 12"></div>',
+            '    <div class="tp-row"><label>X 坐标</label><input id="tp-x" type="number" placeholder="如 10"></div>',
+            '    <div class="tp-row"><label>Y 坐标</label><input id="tp-y" type="number" placeholder="如 8"></div>',
+            '    <div class="tip" id="tp-tip"></div>',
+            '    <div class="tp-actions"><button id="tp-cancel">取消</button><button id="tp-go" class="primary">传送</button></div>',
             '  </div>',
-            '  <div class="sep"></div>',
-            '  <div class="grid">',
-            '    <button id="win" class="win" disabled>立即胜利</button>',
-            '    <button id="lose" class="lose" disabled>立即战败</button>',
-            '  </div>',
-            '  <div class="tip" id="tip">拖动圆球可移动位置</div>',
             '</div>'
         ].join('');
 
@@ -726,6 +1002,15 @@
         ui.noclipBtn = root.getElementById('noclip');
         ui.winBtn = root.getElementById('win');
         ui.loseBtn = root.getElementById('lose');
+        ui.zeroEnemyBtn = root.getElementById('zero-enemy');
+        ui.zeroPartyBtn = root.getElementById('zero-party');
+        ui.oneHitBtn = root.getElementById('one-hit');
+        ui.blockBattleBtn = root.getElementById('block-battle');
+        ui.teleportBox = root.getElementById('teleport-box');
+        ui.tpMap = root.getElementById('tp-map');
+        ui.tpX = root.getElementById('tp-x');
+        ui.tpY = root.getElementById('tp-y');
+        ui.tpTip = root.getElementById('tp-tip');
 
         placeBall(window.innerWidth - BALL - 10, Math.round(window.innerHeight * 0.16));
 
@@ -858,6 +1143,32 @@
             setTip(res.msg, !res.ok);
         });
 
+        ui.zeroEnemyBtn.addEventListener('click', function () {
+            setTip(zeroEnemyHp() ? '已把敌方生命设为 0' : '未能清空敌方生命');
+        });
+
+        ui.zeroPartyBtn.addEventListener('click', function () {
+            setTip(zeroPartyHp() ? '已把我方生命设为 0' : '未能清空我方生命');
+        });
+
+        ui.oneHitBtn.addEventListener('click', function () {
+            var on = setOneHitKill(!window.cheatIsOneHitKillOn());
+            ui.oneHitBtn.innerText = '一击必杀：' + (on ? '开' : '关');
+            ui.oneHitBtn.classList.toggle('on', on);
+            setTip('一击必杀已' + (on ? '开启：一次攻击即可击倒敌人' : '关闭'));
+        });
+
+        ui.blockBattleBtn.addEventListener('click', function () {
+            var on = setBlockBattle(!window.cheatIsBlockBattleOn());
+            ui.blockBattleBtn.innerText = '屏蔽战斗：' + (on ? '开' : '关');
+            ui.blockBattleBtn.classList.toggle('on', on);
+            setTip('屏蔽战斗已' + (on ? '开启：不会进入战斗场景' : '关闭'));
+        });
+
+        root.getElementById('teleport-btn').addEventListener('click', openTeleport);
+        root.getElementById('tp-cancel').addEventListener('click', closeTeleport);
+        root.getElementById('tp-go').addEventListener('click', teleportFromDialog);
+
         document.addEventListener('pointerdown', function (e) {
             if (!ui.open) return;
             if (e.target === host || host.contains(e.target)) return;
@@ -891,7 +1202,9 @@
     window.cheatHelp = function () {
         console.log('[RPG] 作弊球点开即用；控制台可调用：cheatSetHp(9999) / cheatSetGold(999999) / ' +
             'cheatFillHp() / cheatHightlightEventPos() / cheatStopRadar() / cheatSetNoclip(true) / ' +
-            'cheatIsNoclipOn() / cheatBattleVictory() / cheatBattleDefeat()（只把生命设为 0）');
+            'cheatTeleport(mapId,x,y) / cheatBattleVictory() / cheatBattleDefeat()（调用游戏函数快速结算）/ ' +
+            'cheatZeroEnemyHp() / cheatZeroPartyHp()（直接把生命设为 0）/ ' +
+            'cheatSetOneHitKill(true) / cheatSetBlockBattle(true)');
     };
 
     function mountWhenBodyReady() {
