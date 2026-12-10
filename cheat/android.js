@@ -10,7 +10,7 @@
  *   3. require / process / nw 由 shim.js 提供（真·Node 环境），这里不再伪造；
  *   4. 把 MV 的加密标记锁成 false，资源统一由服务端解密后以明文下发。
  *
- * 界面：横屏半透明全屏弹窗，左侧数值修改、右侧功能与战斗开关。
+ * 界面：横屏半透明弹窗，四边内缩（左右更多、上下适中），左侧数值修改、右侧功能与战斗开关。
  * 控制台 API：cheatSetNoclip(true) 穿墙 / cheatTeleport(mapId,x,y) 地图传送 /
  * cheatBattleVictory() / cheatBattleDefeat() 调用游戏函数快速结算 /
  * cheatZeroEnemyHp() / cheatZeroPartyHp() 直接把生命设为 0 /
@@ -20,7 +20,7 @@
 (function () {
     'use strict';
 
-    var VERSION = 12;
+    var VERSION = 13;
     if (window.__RPGCHEAT_READY === VERSION) return;
     window.__RPGCHEAT_READY = VERSION;
 
@@ -745,7 +745,7 @@
     var PAGE_BALL_HIDDEN = true;
 
     var ui = {
-        host: null, btn: null, panel: null, tip: null, radarBtn: null,
+        host: null, btn: null, panel: null, shield: null, tip: null, radarBtn: null,
         noclipBtn: null, winBtn: null, loseBtn: null, zeroEnemyBtn: null, zeroPartyBtn: null,
         oneHitBtn: null, blockBattleBtn: null,
         teleportBox: null, tpMap: null, tpX: null, tpY: null, tpTip: null,
@@ -759,16 +759,6 @@
         var maxTop = window.innerHeight - BALL - 4;
         ui.host.style.left = clamp(left, 4, Math.max(4, maxLeft)) + 'px';
         ui.host.style.top = clamp(top, 4, Math.max(4, maxTop)) + 'px';
-    }
-
-    /** 手机端面板是半透明全屏弹窗，铺满横屏，不需要按悬浮球位置计算 */
-    function placePanel() {
-        if (!ui.open || !ui.panel) return;
-        ui.panel.style.left = '0';
-        ui.panel.style.top = '0';
-        ui.panel.style.width = '100%';
-        ui.panel.style.height = '100%';
-        ui.panel.style.maxHeight = 'none';
     }
 
     function setTip(msg, isError) {
@@ -799,10 +789,10 @@
         ui.open = (typeof force === 'boolean') ? force : !ui.open;
         notifyHost(ui.open);
         ui.panel.style.display = ui.open ? 'flex' : 'none';
+        ui.shield.style.display = ui.open ? 'block' : 'none';
         ui.btn.classList.toggle('active', ui.open);
 
         if (ui.open) {
-            placePanel();
             if (window.cheatIsRadarOn()) ui.radarBtn.innerText = '事件雷达：开';
             if (ui.noclipBtn) {
                 var noclipOn = window.cheatIsNoclipOn();
@@ -902,9 +892,14 @@
             'font:700 13px/1 sans-serif;letter-spacing:1px;opacity:.62;',
             'cursor:grab;user-select:none;touch-action:none;}',
             '.ball.active{opacity:1;background:radial-gradient(circle at 32% 28%,#8ef0b8,#0f9f63 72%);}',
-            '/* 横屏半透明全屏弹窗：两列布局，左数值右功能 */',
-            '.panel{position:fixed;z-index:1;display:none;left:0;top:0;width:100%;height:100%;',
+            '/* 面板打开时的全屏透明遮罩：吞掉所有输入，游戏画布收不到点击 */',
+            '.shield{position:fixed;left:0;top:0;width:100%;height:100%;z-index:0;display:none;touch-action:none;}',
+            '/* 横屏半透明弹窗：四边内缩避免按钮贴边难点击；vw/vh 随分辨率自适应，clamp 限制极端宽高比 */',
+            '.panel{position:fixed;z-index:1;display:none;',
+            'left:clamp(24px,6vw,72px);right:clamp(24px,6vw,72px);',
+            'top:clamp(12px,4vh,40px);bottom:clamp(12px,4vh,40px);',
             'box-sizing:border-box;flex-direction:column;padding:8px 14px 4px;',
+            'border:1px solid rgba(79,195,247,.25);border-radius:12px;',
             'background:rgba(10,12,20,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);',
             'color:#e9e9f2;font:13px/1.35 sans-serif;}',
             '.head{display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;',
@@ -944,6 +939,7 @@
             '.teleport .tp-actions{display:flex;gap:8px;justify-content:flex-end;}',
             '</style>',
             '<div class="ball" id="ball">作弊</div>',
+            '<div class="shield" id="shield"></div>',
             '<div class="panel" id="panel">',
             '  <div class="head"><span class="title">功能面板</span><span class="close" id="close">×</span></div>',
             '  <div class="cols">',
@@ -997,6 +993,7 @@
         ui.btn = root.getElementById('ball');
         if (ui.btn && PAGE_BALL_HIDDEN) ui.btn.style.display = 'none';
         ui.panel = root.getElementById('panel');
+        ui.shield = root.getElementById('shield');
         ui.tip = root.getElementById('tip');
         ui.radarBtn = root.getElementById('radar');
         ui.noclipBtn = root.getElementById('noclip');
@@ -1064,8 +1061,11 @@
 
         ui.btn.addEventListener('pointerdown', onPointerDown);
 
-        var BLOCKED = ['pointerdown', 'pointerup', 'pointermove', 'click', 'dblclick',
-            'mousedown', 'mouseup', 'keydown', 'keyup', 'wheel', 'contextmenu'];
+        // touch 事件必须一并拦：MV/MZ 的 TouchInput 监听的是 document 上的 touchstart/touchend，
+        // 只拦 pointer/mouse 的话，点面板按钮仍会触发游戏内点击
+        var BLOCKED = ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'click', 'dblclick',
+            'mousedown', 'mouseup', 'mousemove', 'touchstart', 'touchmove', 'touchend', 'touchcancel',
+            'keydown', 'keyup', 'wheel', 'contextmenu'];
         [ui.btn, ui.panel].forEach(function (el) {
             BLOCKED.forEach(function (evt) {
                 el.addEventListener(evt, function (e) { e.stopPropagation(); }, false);
@@ -1169,16 +1169,22 @@
         root.getElementById('tp-cancel').addEventListener('click', closeTeleport);
         root.getElementById('tp-go').addEventListener('click', teleportFromDialog);
 
-        document.addEventListener('pointerdown', function (e) {
-            if (!ui.open) return;
-            if (e.target === host || host.contains(e.target)) return;
-            togglePanel(false);
-        }, true);
+        // 面板打开时铺一层全屏透明遮罩：点在面板外＝点在遮罩上，整个手势都被吞掉，
+        // 抬起时才收起面板，避免“关闭面板的那次点击”漏给游戏
+        var SHIELD_EVENTS = ['pointerdown', 'pointerup', 'pointercancel', 'pointermove',
+            'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick',
+            'touchstart', 'touchmove', 'touchend', 'touchcancel', 'wheel', 'contextmenu'];
+        SHIELD_EVENTS.forEach(function (evt) {
+            ui.shield.addEventListener(evt, function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (evt === 'pointerup' || evt === 'touchend' || evt === 'mouseup') togglePanel(false);
+            }, false);
+        });
 
         window.addEventListener('resize', function () {
             var r = host.getBoundingClientRect();
             placeBall(r.left, r.top);
-            placePanel();
         });
     }
 
